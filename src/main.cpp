@@ -1,61 +1,57 @@
+// ---------------------------------------------------------------------------
+// SCHUMANS3 WATCH — a wearable instrument built on the M5Stack CoreS3.
+//
+// Designed for the bare core with the DIN / M5GO base REMOVED, which is what
+// you actually wear. That constraint drives the whole design:
+//
+//   * Port A (G1/G2) is on the core itself and survives. It is an I2C *bus*,
+//     so one Grove hub restores ENV III and anything else I2C at once — you
+//     never needed three sockets, you needed one bus.
+//   * Port B / C are gone, so there is no haptic motor to feel. The wave
+//     engine still runs and can render its breathing envelope through the
+//     built-in speaker instead (SYSTEM > Speaker haptic).
+//   * Battery drops to the internal ~500 mAh. Endurance is therefore a
+//     first-class feature, not an afterthought: wrist-raise wake, ambient
+//     backlight, palm-cover sleep, and radios that only exist while used.
+//
+// Nine faces, swipe left/right. Tap and hold do face-specific things, and the
+// footer always tells you what they are.
+//
+// Cores: the 1 ms wave synthesis owns core 1; UI, sensors, mesh and serial
+// run on core 0.
+// ---------------------------------------------------------------------------
+
 #include <Arduino.h>
 #include <M5Unified.h>
-#include <M5UnitENV.h>
-#include <math.h>
-#include <stdio.h>
+#include <WiFi.h>
+#include <string.h>
 
-// ---------------------------------------------------------------------------
-// CoreS3 + Port B DC motor haptic pulse device.
-//
-// Architecture:
-//  - Core 1: FreeRTOS wave task with vTaskDelayUntil (1 ms synthesis).
-//            LEDC hardware owns the 20 kHz silent PWM carrier.
-//  - Core 0: touch, serial, dashboard, optional ENV III (Port A) polling.
-//
-// Optional ENV III (Port A / red Grove): SHT30 + QMP6988. When present,
-// ambient mode micro-adjusts the Ohm carrier from barometric pressure
-// (and lightly from temperature) within 134–138 Hz. This is novelty
-// "desk ambient" tuning — not atmospheric impedance matching, not a
-// room-scale EM/acoustic therapy bubble, and not required to run.
-//
-// Modes: SQUARE (7.83 Hz) / WAVE (Ohm + ripple + 0.1 Hz envelope).
-// Standalone: auto-starts WAVE with or without a PC / ENV III attached.
-// ---------------------------------------------------------------------------
+#include "svc_env.h"
+#include "svc_ledger.h"
+#include "svc_mesh.h"
+#include "svc_motion.h"
+#include "svc_omni.h"
+#include "svc_power.h"
+#include "svc_settings.h"
+#include "svc_time.h"
+#include "svc_wave.h"
+#include "ui_faces.h"
+#include "ui_theme.h"
+#include "watch_state.h"
 
-static const int MOTOR_PIN = 8;             // Port B G8
-static const int MOTOR_PIN2 = 9;            // Port B G9 held low
-static const int PORTA_SDA = 2;             // CoreS3 Port A
-static const int PORTA_SCL = 1;
-
-static const float PULSE_HZ = 7.83f;
-static const float OHM_HZ_BASE = 136.1f;
-static const float OHM_HZ_MIN = 134.0f;
-static const float OHM_HZ_MAX = 138.0f;
-static const float WAVE_ENVELOPE_HZ = 0.1f;
-static const float WAVE_MAX_FRACTION = 0.85f;
-static const float SEA_LEVEL_PA = 101325.0f;
-
-static const int PWM_RES_BITS = 10;
-static const int PWM_MAX_DUTY = (1 << PWM_RES_BITS) - 1;
-static const int PWM_CARRIER_HZ = 20000;
-static const int PWM_CHANNEL = 0;
-
-static const TickType_t WAVE_PERIOD_TICKS = pdMS_TO_TICKS(1);
-static const uint32_t SQUARE_HALF_PERIOD_US =
-    (uint32_t)((1000000.0f / PULSE_HZ) / 2.0f);
-static const uint32_t ENV_POLL_MS = 2000;
-
-enum PulseMode : uint8_t { MODE_SQUARE = 0, MODE_WAVE = 1 };
-
-// --- Shared control / live meters ---
+// ===== global state definitions ============================================
 portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
 volatile bool g_running = true;
 volatile PulseMode g_mode = MODE_WAVE;
 volatile uint16_t g_powerLevel = PWM_MAX_DUTY;
 volatile bool g_restartWave = true;
 volatile float g_ohmHz = OHM_HZ_BASE;
-volatile bool g_ambientTune = true;  // used only when ENV III is present
-
+volatile bool g_ambientTune = true;
+volatile bool g_softRipple = true;
+volatile bool g_antiFatigue = true;
+volatile bool g_softStartEn = true;
+volatile uint32_t g_rampStartMs = 0;
+volatile float g_liveRamp = 1.0f;
 volatile bool g_motorOn = false;
 volatile uint16_t g_liveDuty = 0;
 volatile float g_liveEnvelope = 0.0f;
@@ -64,516 +60,517 @@ volatile float g_liveRipple = 0.0f;
 volatile uint32_t g_breathCycles = 0;
 volatile uint32_t g_pulseCount = 0;
 volatile uint32_t g_waveCore = 0;
+volatile uint32_t g_sessionLimitMs = 0;
+uint32_t g_sessionDeadlineMs = 0;
 
-// ENV III snapshot (Core 0 only writes)
-bool g_envPresent = false;
-bool g_envPressureOk = false;
-bool g_envTempOk = false;
-float g_pressureHpa = 0.0f;
-float g_tempC = 0.0f;
-float g_humidity = 0.0f;
-float g_altitudeM = 0.0f;
+PowerState g_pwr;
+TimeState g_time;
+EnvState g_env;
+MotionState g_motion;
+OmniState g_omni;
+MeshState g_mesh;
+LedgerState g_ledger;
+UiState g_ui;
 
-SHT3X g_sht30;
-QMP6988 g_qmp6988;
-TaskHandle_t g_waveTask = nullptr;
-
-uint32_t lastTelemetry = 0;
-uint32_t lastUiMs = 0;
-uint32_t lastEnvMs = 0;
-uint32_t bootMs = 0;
-uint32_t runSessionStartMs = 0;
-uint32_t runAccumMs = 0;
-
-static const int SCREEN_W = 320;
-static const uint16_t COL_BG = TFT_BLACK;
-static const uint16_t COL_PANEL = 0x1082;
-static const uint16_t COL_ACCENT = 0x07FF;
-static const uint16_t COL_OK = 0x07E0;
-static const uint16_t COL_STOP = 0xF800;
-static const uint16_t COL_MUTED = 0x8410;
-static const uint16_t COL_TEXT = TFT_WHITE;
-static const uint16_t COL_BAR_BG = 0x2104;
-static const uint16_t COL_BAR_FILL = 0x05FF;
-static const uint16_t COL_BAR_ENV = 0xFFE0;
-
-static inline uint16_t snapU16(volatile uint16_t *p) {
-    portENTER_CRITICAL(&g_mux);
-    uint16_t v = *p;
-    portEXIT_CRITICAL(&g_mux);
-    return v;
-}
-
-static inline float snapF(volatile float *p) {
-    portENTER_CRITICAL(&g_mux);
-    float v = *p;
-    portEXIT_CRITICAL(&g_mux);
-    return v;
-}
-
-static inline void setMotorDuty(uint16_t duty) {
-    if (duty > PWM_MAX_DUTY) duty = PWM_MAX_DUTY;
-    ledcWrite(PWM_CHANNEL, duty);
-    g_liveDuty = duty;
-    g_motorOn = duty > 0;
-}
-
-void formatUptime(char *buf, size_t n, uint32_t sec) {
-    uint32_t h = sec / 3600UL;
-    uint32_t m = (sec % 3600UL) / 60UL;
-    uint32_t s = sec % 60UL;
-    snprintf(buf, n, "%02lu:%02lu:%02lu", (unsigned long)h, (unsigned long)m,
-             (unsigned long)s);
+// ===== helpers ==============================================================
+void watchToast(const char *msg) {
+    snprintf(g_ui.toast, sizeof(g_ui.toast), "%s", msg);
+    g_ui.toastUntilMs = millis() + 1800;
 }
 
 uint32_t currentRunMs(uint32_t nowMs) {
-    if (!g_running) return runAccumMs;
-    return runAccumMs + (nowMs - runSessionStartMs);
+    if (!g_running) return g_ui.runAccumMs;
+    return g_ui.runAccumMs + (nowMs - g_ui.runSessionStartMs);
 }
 
-float clampOhm(float hz) {
-    if (hz < OHM_HZ_MIN) return OHM_HZ_MIN;
-    if (hz > OHM_HZ_MAX) return OHM_HZ_MAX;
-    return hz;
-}
-
-// Novelty ambient detune from pressure (+ light temp). Not physics therapy.
-float computeAmbientOhm(float pressurePa, float tempC, bool haveTemp) {
-    float pressureVariance = (SEA_LEVEL_PA - pressurePa) / 1000.0f;
-    float tempVariance = haveTemp ? ((25.0f - tempC) / 10.0f) : 0.0f;
-    return clampOhm(OHM_HZ_BASE + pressureVariance * 0.05f +
-                    tempVariance * 0.02f);
-}
-
-void drawBar(int x, int y, int w, int h, float frac, uint16_t fill,
-             float marker = -1.0f) {
-    if (frac < 0.0f) frac = 0.0f;
-    if (frac > 1.0f) frac = 1.0f;
-    M5.Lcd.fillRect(x, y, w, h, COL_BAR_BG);
-    int fw = (int)(frac * w + 0.5f);
-    if (fw > 0) M5.Lcd.fillRect(x, y, fw, h, fill);
-    M5.Lcd.drawRect(x, y, w, h, COL_MUTED);
-    if (marker >= 0.0f) {
-        if (marker > 1.0f) marker = 1.0f;
-        int mx = x + (int)(marker * (w - 1));
-        M5.Lcd.drawFastVLine(mx, y - 1, h + 2, COL_BAR_ENV);
+// ===== screen policy ========================================================
+static void screenWake() {
+    g_ui.lastActivityMs = millis();
+    if (!g_ui.screenOn) {
+        g_ui.screenOn = true;
+        M5.Display.setBrightness(g_ui.brightness);
     }
 }
 
-void drawDashboard(bool fullRedraw) {
-    const uint32_t nowMs = millis();
-    const bool running = g_running;
-    const bool motorOn = g_motorOn;
-    const PulseMode mode = g_mode;
-    const uint16_t powerLevel = snapU16(&g_powerLevel);
-    const uint16_t liveDuty = snapU16(&g_liveDuty);
-    const float liveEnvelope = g_liveEnvelope;
-    const float liveOhm = g_liveOhm;
-    const float liveRipple = g_liveRipple;
-    const float ohmHz = snapF(&g_ohmHz);
-    const uint32_t breathCycles = g_breathCycles;
-    const uint32_t pulseCount = g_pulseCount;
-    const uint32_t waveCore = g_waveCore;
-    const bool ambient = g_envPresent && g_ambientTune;
-
-    const int powerPct = (int)(powerLevel * 100UL / PWM_MAX_DUTY);
-    const int dutyPct = (int)(liveDuty * 100UL / PWM_MAX_DUTY);
-    char bootUp[16];
-    char runUp[16];
-    formatUptime(bootUp, sizeof(bootUp), (nowMs - bootMs) / 1000UL);
-    formatUptime(runUp, sizeof(runUp), currentRunMs(nowMs) / 1000UL);
-
-    if (fullRedraw) {
-        M5.Lcd.fillScreen(COL_BG);
-        M5.Lcd.fillRect(0, 0, SCREEN_W, 28, COL_PANEL);
-        M5.Lcd.setTextSize(2);
-        M5.Lcd.setTextColor(COL_ACCENT, COL_PANEL);
-        M5.Lcd.setCursor(6, 6);
-        M5.Lcd.print("SCHUMAN S3");
-        M5.Lcd.setTextSize(1);
-        M5.Lcd.setTextColor(COL_MUTED, COL_BG);
-        M5.Lcd.setCursor(6, 226);
-        M5.Lcd.print("Tap start/stop  Serial: START STOP POWER MODE AMBIENT");
-    }
-
-    M5.Lcd.fillRoundRect(200, 4, 114, 20, 4,
-                         running ? (motorOn ? COL_OK : COL_ACCENT) : COL_STOP);
-    M5.Lcd.setTextSize(1);
-    M5.Lcd.setTextColor(TFT_BLACK,
-                         running ? (motorOn ? COL_OK : COL_ACCENT) : COL_STOP);
-    M5.Lcd.setCursor(210, 10);
-    if (!running) {
-        M5.Lcd.print("  STOPPED  ");
-    } else if (mode == MODE_WAVE) {
-        M5.Lcd.print(ambient ? "  AMBIENT  " : "  EMITTING ");
-    } else {
-        M5.Lcd.print(motorOn ? "  PULSING  " : "  IDLE GAP ");
-    }
-
-    M5.Lcd.fillRect(0, 30, SCREEN_W, 18, COL_BG);
-    M5.Lcd.setTextColor(COL_TEXT, COL_BG);
-    M5.Lcd.setCursor(6, 34);
-    if (mode == MODE_SQUARE) {
-        M5.Lcd.printf("MODE SQUARE  Core%lu  %.2f Hz @ Port B",
-                      (unsigned long)waveCore, PULSE_HZ);
-    } else {
-        M5.Lcd.printf("MODE WAVE    Core%lu  Ohm %.2f Hz %s",
-                      (unsigned long)waveCore, ohmHz,
-                      ambient ? "(env-tuned)" : "(fixed)");
-    }
-
-    M5.Lcd.fillRect(4, 52, 198, 78, COL_PANEL);
-    M5.Lcd.setTextColor(COL_MUTED, COL_PANEL);
-    M5.Lcd.setCursor(10, 58);
-    M5.Lcd.print("FREQUENCY MATRIX");
-    M5.Lcd.setTextColor(COL_TEXT, COL_PANEL);
-    M5.Lcd.setCursor(10, 74);
-    if (mode == MODE_WAVE) {
-        M5.Lcd.printf("Ohm carrier   %6.2f Hz", ohmHz);
-        M5.Lcd.setCursor(10, 88);
-        M5.Lcd.printf("Ripple        %6.2f Hz", PULSE_HZ);
-        M5.Lcd.setCursor(10, 102);
-        M5.Lcd.printf("Envelope      %6.2f Hz  (6 cpm)", WAVE_ENVELOPE_HZ);
-        M5.Lcd.setCursor(10, 116);
-        M5.Lcd.printf("PWM carrier   %5d Hz  HW LEDC", PWM_CARRIER_HZ);
-    } else {
-        M5.Lcd.printf("Pulse         %6.2f Hz", PULSE_HZ);
-        M5.Lcd.setCursor(10, 88);
-        M5.Lcd.print("Ohm carrier        off");
-        M5.Lcd.setCursor(10, 102);
-        M5.Lcd.print("Envelope           off");
-        M5.Lcd.setCursor(10, 116);
-        M5.Lcd.printf("PWM carrier   %5d Hz  HW LEDC", PWM_CARRIER_HZ);
-    }
-
-    M5.Lcd.fillRect(206, 52, 110, 78, COL_PANEL);
-    M5.Lcd.setTextColor(COL_MUTED, COL_PANEL);
-    M5.Lcd.setCursor(212, 58);
-    M5.Lcd.print("LIVE SIGNAL");
-    M5.Lcd.setTextColor(COL_TEXT, COL_PANEL);
-    M5.Lcd.setCursor(212, 74);
-    M5.Lcd.printf("Duty  %3d%%", dutyPct);
-    drawBar(212, 88, 92, 10, liveDuty / (float)PWM_MAX_DUTY, COL_BAR_FILL,
-            mode == MODE_WAVE ? liveEnvelope : -1.0f);
-    M5.Lcd.setTextColor(COL_MUTED, COL_PANEL);
-    M5.Lcd.setCursor(212, 104);
-    M5.Lcd.print("Ohm");
-    drawBar(236, 104, 68, 8, (liveOhm * 0.5f) + 0.5f, COL_ACCENT);
-    M5.Lcd.setCursor(212, 118);
-    M5.Lcd.print("Rip");
-    drawBar(236, 118, 68, 8, (liveRipple * 0.5f) + 0.5f, COL_OK);
-
-    M5.Lcd.fillRect(4, 134, 312, 86, COL_PANEL);
-    M5.Lcd.setTextColor(COL_MUTED, COL_PANEL);
-    M5.Lcd.setCursor(10, 140);
-    M5.Lcd.print(g_envPresent ? "ANALYTICS + ENV III (Port A)" : "ANALYTICS");
-    M5.Lcd.setTextColor(COL_TEXT, COL_PANEL);
-    M5.Lcd.setCursor(10, 156);
-    M5.Lcd.printf("Power %3d%%", powerPct);
-    drawBar(78, 156, 100, 10, powerPct / 100.0f, COL_ACCENT);
-    M5.Lcd.setCursor(188, 156);
-    M5.Lcd.printf("Breath %lu  Puls %lu", (unsigned long)breathCycles,
-                  (unsigned long)pulseCount);
-
-    M5.Lcd.setCursor(10, 174);
-    M5.Lcd.printf("Boot %s   Run %s", bootUp, runUp);
-
-    M5.Lcd.setTextColor(COL_MUTED, COL_PANEL);
-    M5.Lcd.setCursor(10, 192);
-    if (g_envPresent) {
-        M5.Lcd.printf("P %.1f hPa  T %.1fC  RH %.0f%%  alt %.0fm",
-                      g_pressureHpa, g_tempC, g_humidity, g_altitudeM);
-        M5.Lcd.setCursor(10, 208);
-        M5.Lcd.printf("Ambient %s  Ohm->%.2f  desk OK without body contact",
-                      g_ambientTune ? "ON " : "OFF", ohmHz);
-    } else {
-        M5.Lcd.print("ENV III: not connected (optional Port A)");
-        M5.Lcd.setCursor(10, 208);
-        M5.Lcd.printf("Fixed Ohm %.1f Hz  wearable or desk still works",
-                      OHM_HZ_BASE);
-    }
+static void screenSleep() {
+    if (!g_ui.screenOn) return;
+    g_ui.screenOn = false;
+    M5.Display.setBrightness(0);
 }
 
-void markRunning(bool on) {
-    uint32_t now = millis();
-    if (on && !g_running) {
-        runSessionStartMs = now;
-        g_running = true;
-        g_restartWave = true;
-    } else if (!on && g_running) {
-        runAccumMs += now - runSessionStartMs;
-        g_running = false;
-        setMotorDuty(0);
-        g_liveOhm = 0.0f;
-        g_liveRipple = 0.0f;
-        g_liveEnvelope = 0.0f;
-    }
+void actionSleepNow() {
+    screenSleep();
 }
 
-void pollEnvIII() {
-    if (!g_envPresent) return;
-
-    bool gotP = g_qmp6988.update();
-    bool gotT = g_sht30.update();
-    g_envPressureOk = gotP;
-    g_envTempOk = gotT;
-
-    if (gotP) {
-        g_pressureHpa = g_qmp6988.pressure / 100.0f;
-        g_altitudeM = g_qmp6988.altitude;
+// ===== actions ==============================================================
+void actionSyncTime() {
+    char ssid[40] = {0};
+    char pass[68] = {0};
+    if (!settingsGetWifi(ssid, sizeof(ssid), pass, sizeof(pass))) {
+        watchToast("no wifi saved");
+        Serial.println("{\"warn\":\"no wifi credentials; send: WIFI <ssid> <pass>\"}");
+        return;
     }
-    if (gotT) {
-        g_tempC = g_sht30.cTemp;
-        g_humidity = g_sht30.humidity;
+    bool meshWasUp = g_mesh.ready;
+    if (meshWasUp) meshEnd();
+
+    watchToast("connecting...");
+    facesDraw(millis());
+
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(ssid, pass);
+    g_ui.wifiOn = true;
+    uint32_t start = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - start < 12000) {
+        delay(200);
+    }
+    if (WiFi.status() != WL_CONNECTED) {
+        WiFi.mode(WIFI_OFF);
+        g_ui.wifiOn = false;
+        watchToast("wifi failed");
+        if (meshWasUp) meshBegin();
+        return;
     }
 
-    if (g_ambientTune && gotP) {
-        g_ohmHz = computeAmbientOhm(g_qmp6988.pressure, g_tempC, gotT);
-    } else if (!g_ambientTune) {
-        g_ohmHz = OHM_HZ_BASE;
-    }
+    watchToast("syncing NTP...");
+    facesDraw(millis());
+    bool ok = timeSyncNtpBlocking(8000);
+
+    WiFi.disconnect(true, true);
+    WiFi.mode(WIFI_OFF);
+    g_ui.wifiOn = false;
+    if (meshWasUp) meshBegin();
+
+    watchToast(ok ? "clock synced" : "NTP timeout");
+    if (ok) ledgerAppend("NTPSYNC", "clock set from pool.ntp.org");
 }
 
-void WaveformTask(void *pvParameters) {
-    (void)pvParameters;
-    g_waveCore = xPortGetCoreID();
-    TickType_t xLastWakeTime = xTaskGetTickCount();
-    uint32_t waveStartUs = micros();
-    uint32_t lastSquareToggleUs = micros();
-    bool squareOn = false;
+// ===== gesture handling =====================================================
+static bool g_touchDown = false;
+static int g_touchStartX = 0, g_touchStartY = 0;
+static int g_touchLastX = 0, g_touchLastY = 0;
+static uint32_t g_touchStartMs = 0;
+static bool g_touchMoved = false;
+static bool g_holdFired = false;
+static const int SWIPE_MIN_PX = 55;
+static const int MOVE_SLOP_PX = 14;
+static const uint32_t HOLD_MS = 700;
 
-    for (;;) {
-        if (g_restartWave) {
-            g_restartWave = false;
-            waveStartUs = micros();
-            lastSquareToggleUs = waveStartUs;
-            squareOn = false;
+static void nextFace(int8_t dir) {
+    int n = (int)g_ui.face + dir;
+    if (n < 0) n = FACE_COUNT - 1;
+    if (n >= FACE_COUNT) n = 0;
+    facesGoto((WatchFace)n, dir);
+}
+
+static void handleTouch(uint32_t nowMs) {
+    if (M5.Touch.getCount() == 0) {
+        if (g_touchDown) {
+            // Released without the library reporting it (finger left panel).
+            g_touchDown = false;
         }
+        return;
+    }
+    auto t = M5.Touch.getDetail(0);
 
-        if (!g_running) {
-            setMotorDuty(0);
-            g_liveOhm = 0.0f;
-            g_liveRipple = 0.0f;
-            g_liveEnvelope = 0.0f;
-            vTaskDelayUntil(&xLastWakeTime, WAVE_PERIOD_TICKS);
-            continue;
+    if (t.wasPressed()) {
+        g_touchDown = true;
+        g_touchStartX = t.x;
+        g_touchStartY = t.y;
+        g_touchLastX = t.x;
+        g_touchLastY = t.y;
+        g_touchStartMs = nowMs;
+        g_touchMoved = false;
+        g_holdFired = false;
+        // A touch on a sleeping screen only wakes it.
+        if (!g_ui.screenOn) {
+            screenWake();
+            g_holdFired = true;   // suppress the action for this gesture
         }
+        return;
+    }
 
-        const PulseMode mode = g_mode;
-        const uint16_t powerLevel = snapU16(&g_powerLevel);
-        const float ohmHz = snapF(&g_ohmHz);
-        const uint32_t nowUs = micros();
+    if (t.isPressed()) {
+        g_touchLastX = t.x;
+        g_touchLastY = t.y;
+        int dx = t.x - g_touchStartX;
+        int dy = t.y - g_touchStartY;
+        if (abs(dx) > MOVE_SLOP_PX || abs(dy) > MOVE_SLOP_PX) g_touchMoved = true;
+        if (!g_touchMoved && !g_holdFired &&
+            (nowMs - g_touchStartMs) > HOLD_MS) {
+            g_holdFired = true;
+            screenWake();
+            facesHold(g_touchStartX, g_touchStartY);
+        }
+        return;
+    }
 
-        if (mode == MODE_SQUARE) {
-            if (nowUs - lastSquareToggleUs >= SQUARE_HALF_PERIOD_US) {
-                lastSquareToggleUs = nowUs;
-                squareOn = !squareOn;
-                if (squareOn) g_pulseCount++;
-            }
-            setMotorDuty(squareOn ? powerLevel : 0);
-            g_liveOhm = 0.0f;
-            g_liveRipple = squareOn ? 1.0f : -1.0f;
-            g_liveEnvelope = 1.0f;
+    if (t.wasReleased()) {
+        g_touchDown = false;
+        int dx = g_touchLastX - g_touchStartX;
+        int dy = g_touchLastY - g_touchStartY;
+        screenWake();
+
+        if (abs(dx) >= SWIPE_MIN_PX && abs(dx) > abs(dy)) {
+            nextFace(dx < 0 ? +1 : -1);        // swipe left -> next face
+            return;
+        }
+        if (dy <= -SWIPE_MIN_PX && abs(dy) > abs(dx)) {
+            screenSleep();                      // swipe up -> sleep now
+            return;
+        }
+        if (!g_holdFired && !g_touchMoved) {
+            facesTap(g_touchStartX, g_touchStartY);
+        }
+    }
+}
+
+// ===== serial console =======================================================
+static void printStatus(uint32_t nowMs) {
+    char bootUp[16], runUp[16];
+    uint32_t bootS = (nowMs - g_ui.bootMs) / 1000UL;
+    uint32_t runS = currentRunMs(nowMs) / 1000UL;
+    snprintf(bootUp, sizeof(bootUp), "%02lu:%02lu:%02lu",
+             (unsigned long)(bootS / 3600), (unsigned long)((bootS % 3600) / 60),
+             (unsigned long)(bootS % 60));
+    snprintf(runUp, sizeof(runUp), "%02lu:%02lu:%02lu",
+             (unsigned long)(runS / 3600), (unsigned long)((runS % 3600) / 60),
+             (unsigned long)(runS % 60));
+    WallClock wc = timeNow();
+
+    Serial.printf(
+        "{\"status\":\"%s\",\"face\":\"%s\",\"mode\":\"%s\",\"ohm_hz\":%.2f,"
+        "\"power_pct\":%d,\"duty_pct\":%d,\"ramp_pct\":%.0f,"
+        "\"envelope_pct\":%.0f,\"breath_cycles\":%lu,\"pulses\":%lu,"
+        "\"wave_core\":%lu,\"ripple\":\"%s\",\"soft_start\":%s,"
+        "\"anti_fatigue\":%s,\"speaker_haptic\":%s,"
+        "\"battery_pct\":%d,\"battery_mv\":%ld,\"battery_ma\":%ld,"
+        "\"charging\":%s,\"draw_ma\":%.0f,\"est_min_left\":%.0f,"
+        "\"clock\":\"%02d:%02d:%02d\",\"clock_valid\":%s,\"ntp\":%s,"
+        "\"tz_min\":%ld,\"steps\":%lu,\"heading\":%.0f,\"activity\":%.2f,"
+        "\"env_iii\":%s,\"ambient\":%s,\"temp_c\":%.2f,\"humidity_pct\":%.1f,"
+        "\"pressure_hPa\":%.2f,\"altitude_m\":%.1f,"
+        "\"lux\":%u,\"prox\":%u,"
+        "\"omni\":%s,\"peak_hz\":%.0f,\"rms_db\":%.1f,"
+        "\"mesh\":%s,\"peers\":%d,\"mesh_tx\":%lu,\"mesh_rx\":%lu,"
+        "\"ledger_seq\":%lu,\"sd\":%s,"
+        "\"screen_on\":%s,\"bright\":%d,\"heap\":%u,"
+        "\"boot_uptime\":\"%s\",\"run_uptime\":\"%s\",\"standalone\":true}\n",
+        g_running ? "PULSING" : "STOPPED", kFaceNames[g_ui.face],
+        pulseModeName(g_mode), snapF(&g_ohmHz),
+        (int)(snapU16(&g_powerLevel) * 100UL / PWM_MAX_DUTY),
+        (int)(snapU16(&g_liveDuty) * 100UL / PWM_MAX_DUTY),
+        g_liveRamp * 100.0f, g_liveEnvelope * 100.0f,
+        (unsigned long)g_breathCycles, (unsigned long)g_pulseCount,
+        (unsigned long)g_waveCore, g_softRipple ? "soft_square" : "sine",
+        g_softStartEn ? "true" : "false", g_antiFatigue ? "true" : "false",
+        g_ui.speakerHaptic ? "true" : "false",
+        g_pwr.batPct, (long)g_pwr.batMv, (long)g_pwr.batMa,
+        g_pwr.charging ? "true" : "false", g_pwr.avgDrawMa,
+        g_pwr.estMinutesLeft,
+        wc.hour24, wc.minute, wc.second, wc.valid ? "true" : "false",
+        g_time.ntpSynced ? "true" : "false", (long)g_time.tzOffsetMin,
+        (unsigned long)g_motion.steps, g_motion.headingDeg, g_motion.activity,
+        g_env.present ? "true" : "false", g_ambientTune ? "true" : "false",
+        g_env.tempC, g_env.humidity, g_env.pressureHpa, g_env.altitudeM,
+        g_env.alsLux, g_env.proximity,
+        omniActive() ? "true" : "false", g_omni.peakHz, g_omni.rmsDb,
+        g_mesh.ready ? "true" : "false", meshLivePeerCount(nowMs),
+        (unsigned long)g_mesh.sent, (unsigned long)g_mesh.recv,
+        (unsigned long)g_ledger.seq, g_ledger.sdOk ? "true" : "false",
+        g_ui.screenOn ? "true" : "false", g_ui.brightness,
+        (unsigned)ESP.getFreeHeap(), bootUp, runUp);
+}
+
+static void handleSerial() {
+    if (Serial.available() <= 0) return;
+    String raw = Serial.readStringUntil('\n');
+    raw.trim();
+    String cmd = raw;
+    cmd.toUpperCase();
+    if (cmd.length() == 0) return;
+
+    // --- wave engine (unchanged from the original firmware) ---------------
+    if (cmd == "STOP") {
+        waveMarkRunning(false);
+    } else if (cmd == "START") {
+        waveMarkRunning(true);
+    } else if (cmd == "MODE SQUARE" || cmd == "PROTOCOL SQUARE") {
+        waveApplyProtocol(MODE_SQUARE);
+    } else if (cmd == "MODE WAVE" || cmd == "PROTOCOL WAVE") {
+        waveApplyProtocol(MODE_WAVE);
+    } else if (cmd == "MODE FOCUS" || cmd == "PROTOCOL FOCUS") {
+        waveApplyProtocol(MODE_FOCUS);
+        waveMarkRunning(true);
+        Serial.println("{\"protocol\":\"FOCUS\",\"session_min\":25,"
+                       "\"note\":\"14.3Hz+noise AM focus block\"}");
+    } else if (cmd == "MODE BREATH" || cmd == "PROTOCOL BREATH") {
+        waveApplyProtocol(MODE_BREATH);
+        waveMarkRunning(true);
+        Serial.println("{\"protocol\":\"BREATH\",\"session_min\":12,"
+                       "\"note\":\"0.1Hz urge-reset breathing cue\"}");
+    } else if (cmd == "MODE WINDDOWN" || cmd == "PROTOCOL WINDDOWN") {
+        waveApplyProtocol(MODE_WINDDOWN);
+        waveMarkRunning(true);
+        Serial.println("{\"protocol\":\"WINDDOWN\",\"session_min\":20,"
+                       "\"note\":\"soft 7.83 wind-down\"}");
+    } else if (cmd.startsWith("SESSION ")) {
+        String arg = cmd.substring(8);
+        arg.trim();
+        if (arg == "OFF" || arg == "0") {
+            waveSetSessionMinutes(0);
+            Serial.println("{\"session\":\"off\"}");
         } else {
-            float t = (nowUs - waveStartUs) / 1000000.0f;
-            float ohm = sinf(2.0f * PI * ohmHz * t);
-            float ripple = sinf(2.0f * PI * PULSE_HZ * t);
-            float envelope = sinf(2.0f * PI * WAVE_ENVELOPE_HZ * t);
-            float composite = (ohm + ripple) * 0.5f;
-            float normPower = composite * 0.5f + 0.5f;
-            float normEnvelope = envelope * 0.5f + 0.5f;
-            float dutyF = normPower * normEnvelope * WAVE_MAX_FRACTION *
-                          (powerLevel / (float)PWM_MAX_DUTY) * PWM_MAX_DUTY;
-            setMotorDuty((uint16_t)dutyF);
-            g_liveOhm = ohm;
-            g_liveRipple = ripple;
-            g_liveEnvelope = normEnvelope;
-            uint32_t cyclesNow = (uint32_t)(t * WAVE_ENVELOPE_HZ);
-            if (cyclesNow > g_breathCycles) g_breathCycles = cyclesNow;
+            int mins = constrain(arg.toInt(), 1, 180);
+            waveSetSessionMinutes((uint32_t)mins);
+            Serial.printf("{\"session_min\":%d}\n", mins);
         }
+    } else if (cmd == "AMBIENT ON") {
+        g_ambientTune = true;
+        if (!g_env.present) {
+            Serial.println("{\"warn\":\"ENV III not connected\",\"ambient\":false}");
+        }
+    } else if (cmd == "AMBIENT OFF") {
+        g_ambientTune = false;
+        g_ohmHz = OHM_HZ_BASE;
+    } else if (cmd == "RIPPLE SOFT") {
+        g_softRipple = true;
+    } else if (cmd == "RIPPLE SINE") {
+        g_softRipple = false;
+    } else if (cmd == "ANTIFATIGUE ON") {
+        g_antiFatigue = true;
+    } else if (cmd == "ANTIFATIGUE OFF") {
+        g_antiFatigue = false;
+    } else if (cmd == "SOFTSTART ON") {
+        g_softStartEn = true;
+        waveBeginSoftStart();
+    } else if (cmd == "SOFTSTART OFF") {
+        g_softStartEn = false;
+        g_liveRamp = 1.0f;
+    } else if (cmd == "TEST") {
+        g_mode = MODE_SQUARE;
+        g_powerLevel = PWM_MAX_DUTY;
+        if (!g_running) waveMarkRunning(true); else g_restartWave = true;
+        g_rampStartMs = millis() - SOFT_START_MS;
+        g_liveRamp = 1.0f;
+        screenWake();
+        Serial.println("{\"status\":\"TEST\",\"hint\":\"MODE WAVE to return\"}");
+    } else if (cmd.startsWith("POWER ")) {
+        int pct = constrain(cmd.substring(6).toInt(), 0, 100);
+        g_powerLevel = (uint16_t)(pct * PWM_MAX_DUTY / 100);
+        screenWake();
+    } else if (cmd.startsWith("BRIGHT ")) {
+        int pct = constrain(cmd.substring(7).toInt(), BRIGHT_FLOOR, BRIGHT_CEIL);
+        g_ui.brightness = (uint8_t)pct;
+        g_ui.autoBright = false;
+        screenWake();
 
-        vTaskDelayUntil(&xLastWakeTime, WAVE_PERIOD_TICKS);
+    // --- watch commands ---------------------------------------------------
+    } else if (cmd.startsWith("FACE ")) {
+        int f = cmd.substring(5).toInt();
+        if (f >= 0 && f < FACE_COUNT) {
+            facesGoto((WatchFace)f, 1);
+            screenWake();
+        }
+    } else if (cmd.startsWith("WIFI ")) {
+        int sp = raw.indexOf(' ', 5);
+        if (sp > 0) {
+            String ssid = raw.substring(5, sp);
+            String pass = raw.substring(sp + 1);
+            settingsSaveWifi(ssid.c_str(), pass.c_str());
+            Serial.printf("{\"wifi_saved\":\"%s\"}\n", ssid.c_str());
+        } else {
+            Serial.println("{\"err\":\"usage: WIFI <ssid> <password>\"}");
+        }
+    } else if (cmd == "SYNC") {
+        actionSyncTime();
+    } else if (cmd.startsWith("TZ ")) {
+        // Accepts whole hours, e.g. TZ -7
+        g_time.tzOffsetMin = constrain(cmd.substring(3).toInt(), -12, 14) * 60;
+        settingsSaveSoon();
+    } else if (cmd == "MESH ON") {
+        Serial.printf("{\"mesh\":%s}\n", meshBegin() ? "true" : "false");
+    } else if (cmd == "MESH OFF") {
+        meshEnd();
+    } else if (cmd.startsWith("INTENT ")) {
+        String p = raw.substring(7);
+        Serial.printf("{\"intent_sent\":%s}\n",
+                      meshBroadcastIntent(p.c_str()) ? "true" : "false");
+    } else if (cmd == "PROBE ON") {
+        if (g_ui.speakerHaptic) waveSetSpeakerHaptic(false);
+        Serial.printf("{\"omni\":%s}\n", omniBegin() ? "true" : "false");
+    } else if (cmd == "PROBE OFF") {
+        omniEnd();
+    } else if (cmd == "SPK ON") {
+        if (omniActive()) omniEnd();
+        waveSetSpeakerHaptic(true);
+    } else if (cmd == "SPK OFF") {
+        waveSetSpeakerHaptic(false);
+    } else if (cmd.startsWith("MARK ")) {
+        ledgerAppend("MARK", raw.substring(5).c_str());
+    } else if (cmd == "SLEEP") {
+        screenSleep();
+    } else if (cmd == "WAKE") {
+        screenWake();
+    } else if (cmd == "STEPS RESET") {
+        motionResetSteps();
+    } else if (cmd == "SAVE") {
+        settingsSave();
+        Serial.println("{\"saved\":true}");
+    } else if (cmd == "STATUS") {
+        printStatus(millis());
+        return;
+    } else if (cmd == "HELP") {
+        Serial.println(
+            "{\"commands\":[\"START\",\"STOP\","
+            "\"MODE|PROTOCOL WAVE|SQUARE|FOCUS|BREATH|WINDDOWN\","
+            "\"SESSION n|OFF\",\"POWER n\",\"BRIGHT n\","
+            "\"AMBIENT ON|OFF\",\"RIPPLE SOFT|SINE\","
+            "\"ANTIFATIGUE ON|OFF\",\"SOFTSTART ON|OFF\",\"TEST\","
+            "\"FACE 0-8\",\"WIFI <ssid> <pass>\",\"SYNC\",\"TZ -7\","
+            "\"MESH ON|OFF\",\"INTENT <text>\",\"PROBE ON|OFF\","
+            "\"SPK ON|OFF\",\"MARK <text>\",\"SLEEP\",\"WAKE\","
+            "\"STEPS RESET\",\"SAVE\",\"STATUS\"]}");
+        return;
+    } else {
+        return;
     }
+    settingsSaveSoon();
+    screenWake();
 }
 
-bool initEnvIII() {
-    // Port A I2C — do not hang if the unit is absent.
-    bool pressure = g_qmp6988.begin(&Wire, QMP6988_SLAVE_ADDRESS_L, PORTA_SDA,
-                                    PORTA_SCL, 400000U);
-    bool temp = g_sht30.begin(&Wire, SHT3X_I2C_ADDR, PORTA_SDA, PORTA_SCL,
-                              400000U);
-    if (pressure || temp) {
-        g_envPresent = true;
-        g_envPressureOk = pressure;
-        g_envTempOk = temp;
-        return true;
-    }
-    g_envPresent = false;
-    g_ohmHz = OHM_HZ_BASE;
-    return false;
-}
+// ===== setup / loop =========================================================
+static uint32_t lastTelemetryMs = 0;
+static uint32_t lastUiMs = 0;
+static uint32_t lastEnvMs = 0;
+static uint32_t lastAlsMs = 0;
+static uint32_t lastPowerMs = 0;
+static uint32_t lastImuMs = 0;
 
 void setup() {
     auto cfg = M5.config();
     cfg.serial_baudrate = 115200;
+    cfg.output_power = true;     // Grove Port A 5 V for ENV III
+    cfg.internal_imu = true;
+    cfg.internal_rtc = true;
+    cfg.internal_mic = true;
+    cfg.internal_spk = true;
     M5.begin(cfg);
-
-    pinMode(MOTOR_PIN2, OUTPUT);
-    digitalWrite(MOTOR_PIN2, LOW);
-    ledcSetup(PWM_CHANNEL, PWM_CARRIER_HZ, PWM_RES_BITS);
-    ledcAttachPin(MOTOR_PIN, PWM_CHANNEL);
-    ledcWrite(PWM_CHANNEL, 0);
 
     Serial.begin(115200);
     delay(50);
 
-    bool envOk = initEnvIII();
-    if (envOk) {
-        pollEnvIII();
-        Serial.println(
-            "{\"status\":\"BOOT\",\"env_iii\":true,\"port_a\":true,"
-            "\"ambient_default\":true}");
-    } else {
-        Serial.println(
-            "{\"status\":\"BOOT\",\"env_iii\":false,\"ohm_hz\":136.1,"
-            "\"note\":\"ENV III optional on Port A\"}");
+    settingsBegin();
+    M5.Display.setBrightness(g_ui.brightness);
+
+    if (!uiBegin()) {
+        M5.Display.fillScreen(TFT_RED);
+        M5.Display.setCursor(10, 100);
+        M5.Display.print("canvas alloc failed");
+    }
+    facesBegin();
+
+    timeBegin();
+    motionBegin();
+    alsBegin();
+    bool envOk = envBegin();
+    powerBegin();
+    waveBegin();
+    ledgerBegin();
+
+    if (g_mesh.enabled) {
+        g_mesh.enabled = false;    // meshBegin sets it back on success
+        meshBegin();
     }
 
-    bootMs = millis();
-    runSessionStartMs = bootMs;
-    g_running = true;
-    g_mode = MODE_WAVE;
+    g_ui.bootMs = millis();
+    g_ui.runSessionStartMs = g_ui.bootMs;
+    g_ui.lastActivityMs = g_ui.bootMs;
     g_restartWave = true;
-    lastEnvMs = millis();
+    waveBeginSoftStart();
+    if (g_ui.speakerHaptic) waveSetSpeakerHaptic(true);
 
-    drawDashboard(true);
-    lastTelemetry = millis();
-    lastUiMs = millis();
-
-    xTaskCreatePinnedToCore(WaveformTask, "WaveTask", 4096, nullptr, 2,
-                            &g_waveTask, 1);
+    facesDraw(millis());
+    lastTelemetryMs = lastUiMs = lastEnvMs = lastAlsMs = lastPowerMs =
+        lastImuMs = millis();
 
     Serial.printf(
-        "{\"status\":\"READY\",\"mode\":\"WAVE\",\"ohm_hz\":%.2f,"
-        "\"ripple_hz\":7.83,\"envelope_hz\":0.1,\"pwm_hz\":20000,"
-        "\"pwm_bits\":10,\"env_iii\":%s,\"standalone\":true}\n",
-        snapF(&g_ohmHz), g_envPresent ? "true" : "false");
+        "{\"status\":\"READY\",\"build\":\"watch\",\"faces\":%d,"
+        "\"env_iii\":%s,\"imu\":%s,\"rtc\":%s,\"als\":%s,\"sd\":%s,"
+        "\"battery_mah\":%.0f,\"note\":\"send HELP for commands\"}\n",
+        (int)FACE_COUNT, envOk ? "true" : "false",
+        g_motion.imuOk ? "true" : "false", g_time.rtcOk ? "true" : "false",
+        g_env.alsPresent ? "true" : "false", g_ledger.sdOk ? "true" : "false",
+        BATTERY_MAH_BARE);
 }
 
 void loop() {
     M5.update();
-
-    if (Serial.available() > 0) {
-        String cmd = Serial.readStringUntil('\n');
-        cmd.trim();
-        cmd.toUpperCase();
-        if (cmd == "STOP") {
-            markRunning(false);
-            drawDashboard(true);
-        } else if (cmd == "START") {
-            markRunning(true);
-            drawDashboard(true);
-        } else if (cmd == "MODE SQUARE") {
-            g_mode = MODE_SQUARE;
-            g_restartWave = true;
-            drawDashboard(true);
-        } else if (cmd == "MODE WAVE") {
-            g_mode = MODE_WAVE;
-            g_restartWave = true;
-            drawDashboard(true);
-        } else if (cmd == "AMBIENT ON") {
-            g_ambientTune = true;
-            if (!g_envPresent) {
-                Serial.println(
-                    "{\"warn\":\"ENV III not connected\",\"ambient\":false}");
-            }
-            drawDashboard(true);
-        } else if (cmd == "AMBIENT OFF") {
-            g_ambientTune = false;
-            g_ohmHz = OHM_HZ_BASE;
-            drawDashboard(true);
-        } else if (cmd.startsWith("POWER ")) {
-            int pct = cmd.substring(6).toInt();
-            pct = constrain(pct, 0, 100);
-            g_powerLevel = (uint16_t)(pct * PWM_MAX_DUTY / 100);
-            drawDashboard(true);
-        }
-    }
-
-    if (M5.Touch.getCount()) {
-        auto t = M5.Touch.getDetail(0);
-        if (t.wasPressed()) {
-            markRunning(!g_running);
-            drawDashboard(true);
-        }
-    }
-
     uint32_t nowMs = millis();
-    if (g_envPresent && (nowMs - lastEnvMs >= ENV_POLL_MS)) {
+
+    handleTouch(nowMs);
+    handleSerial();
+
+    if (nowMs - lastImuMs >= IMU_POLL_MS) {
+        lastImuMs = nowMs;
+        motionPoll(nowMs);
+        if (g_ui.wristWake && motionConsumeWristRaise()) screenWake();
+    }
+
+    if (nowMs - lastPowerMs >= POWER_POLL_MS) {
+        lastPowerMs = nowMs;
+        powerPoll(nowMs);
+        facesSample(nowMs);
+    }
+
+    if (g_env.present && (nowMs - lastEnvMs >= ENV_POLL_MS)) {
         lastEnvMs = nowMs;
-        pollEnvIII();
+        envPoll(nowMs);
     }
 
-    if (nowMs - lastUiMs >= 125) {
-        lastUiMs = nowMs;
-        drawDashboard(false);
-    }
-
-    if (nowMs - lastTelemetry >= 1000) {
-        lastTelemetry = nowMs;
-        if (Serial) {
-            char bootUp[16];
-            char runUp[16];
-            formatUptime(bootUp, sizeof(bootUp), (nowMs - bootMs) / 1000UL);
-            formatUptime(runUp, sizeof(runUp), currentRunMs(nowMs) / 1000UL);
-            const int powerPct =
-                (int)(snapU16(&g_powerLevel) * 100UL / PWM_MAX_DUTY);
-            const int dutyPct =
-                (int)(snapU16(&g_liveDuty) * 100UL / PWM_MAX_DUTY);
-            const float ohmHz = snapF(&g_ohmHz);
-
-            if (g_mode == MODE_SQUARE) {
-                Serial.printf(
-                    "{\"status\":\"%s\",\"mode\":\"SQUARE\",\"freq_hz\":7.83,"
-                    "\"power_pct\":%d,\"duty_pct\":%d,\"pulses\":%lu,"
-                    "\"wave_core\":%lu,\"env_iii\":%s,\"boot_uptime\":\"%s\","
-                    "\"run_uptime\":\"%s\",\"uptime_s\":%lu,"
-                    "\"standalone\":true}\n",
-                    g_running ? "PULSING" : "STOPPED", powerPct, dutyPct,
-                    (unsigned long)g_pulseCount, (unsigned long)g_waveCore,
-                    g_envPresent ? "true" : "false", bootUp, runUp,
-                    (unsigned long)((nowMs - bootMs) / 1000UL));
-            } else if (g_envPresent) {
-                Serial.printf(
-                    "{\"status\":\"%s\",\"mode\":\"WAVE\",\"ohm_hz\":%.2f,"
-                    "\"ripple_hz\":7.83,\"envelope_hz\":0.1,\"power_pct\":%d,"
-                    "\"duty_pct\":%d,\"envelope_pct\":%.0f,"
-                    "\"breath_cycles\":%lu,\"wave_core\":%lu,"
-                    "\"env_iii\":true,\"ambient\":%s,\"pressure_hPa\":%.2f,"
-                    "\"temp_c\":%.2f,\"humidity_pct\":%.1f,"
-                    "\"altitude_m\":%.1f,\"boot_uptime\":\"%s\","
-                    "\"run_uptime\":\"%s\",\"uptime_s\":%lu,"
-                    "\"standalone\":true}\n",
-                    g_running ? "PULSING" : "STOPPED", ohmHz, powerPct, dutyPct,
-                    g_liveEnvelope * 100.0f, (unsigned long)g_breathCycles,
-                    (unsigned long)g_waveCore,
-                    g_ambientTune ? "true" : "false", g_pressureHpa, g_tempC,
-                    g_humidity, g_altitudeM, bootUp, runUp,
-                    (unsigned long)((nowMs - bootMs) / 1000UL));
-            } else {
-                Serial.printf(
-                    "{\"status\":\"%s\",\"mode\":\"WAVE\",\"ohm_hz\":%.2f,"
-                    "\"ripple_hz\":7.83,\"envelope_hz\":0.1,\"power_pct\":%d,"
-                    "\"duty_pct\":%d,\"envelope_pct\":%.0f,"
-                    "\"breath_cycles\":%lu,\"wave_core\":%lu,"
-                    "\"env_iii\":false,\"ambient\":false,"
-                    "\"boot_uptime\":\"%s\",\"run_uptime\":\"%s\","
-                    "\"uptime_s\":%lu,\"standalone\":true}\n",
-                    g_running ? "PULSING" : "STOPPED", ohmHz, powerPct, dutyPct,
-                    g_liveEnvelope * 100.0f, (unsigned long)g_breathCycles,
-                    (unsigned long)g_waveCore, bootUp, runUp,
-                    (unsigned long)((nowMs - bootMs) / 1000UL));
+    if (g_env.alsPresent && (nowMs - lastAlsMs >= 400)) {
+        lastAlsMs = nowMs;
+        alsPoll(nowMs);
+        // Palm over the sensor is a deliberate "sleep now" gesture.
+        if (g_env.covered && g_ui.screenOn) screenSleep();
+        if (g_ui.screenOn && g_ui.autoBright) {
+            uint8_t b = alsSuggestedBrightness(g_ui.brightness);
+            if (b != g_ui.brightness) {
+                g_ui.brightness = b;
+                M5.Display.setBrightness(b);
             }
         }
     }
+
+    meshTick(nowMs);
+    waveTick(nowMs);
+    settingsTick(nowMs);
+    if (omniActive() && g_ui.screenOn && g_ui.face == FACE_OMNI) {
+        omniPoll(nowMs);
+    }
+
+    // Screen timeout — the single biggest lever on all-day endurance.
+    if (g_ui.screenOn && !g_pwr.charging &&
+        (nowMs - g_ui.lastActivityMs) > g_ui.screenTimeoutMs) {
+        screenSleep();
+    }
+
+    // Only spend SPI bandwidth when someone can actually see the screen.
+    if (g_ui.screenOn) {
+        uint32_t period = (g_ui.face == FACE_OMNI || g_ui.face == FACE_WAVE)
+                              ? UI_PERIOD_ACTIVE_MS
+                              : 250;
+        if (nowMs - lastUiMs >= period) {
+            lastUiMs = nowMs;
+            facesDraw(nowMs);
+        }
+    }
+
+    if (nowMs - lastTelemetryMs >= 1000) {
+        lastTelemetryMs = nowMs;
+        if (Serial) printStatus(nowMs);
+    }
+
+    // Yield: with the screen off there is nothing to redraw, so idle cheaply.
+    delay(g_ui.screenOn ? 5 : 30);
 }

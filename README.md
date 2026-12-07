@@ -27,13 +27,20 @@ India's values.
 > Stanford.
 
 Firmware for an M5Stack CoreS3 that drives a Grove-connected N20 motor unit
-on Port B with two selectable modes:
+on Port B (or speaker haptic on a bare core) with protocol presets:
 
-- **SQUARE** — on/off toggle at 7.83 Hz, 50% duty. A steady buzz.
-- **WAVE** (default) — additive PWM: **136.1 Hz Ohm carrier** + **7.83 Hz
-  ripple**, intensity swells and fades on a **0.1 Hz** (6-per-minute)
-  breathing envelope. 136.1 Hz is a faster haptic tone only — not a
-  crystal/planetary transmitter.
+- **FOCUS** — steady **14.3 Hz** soft-square + light noise AM; **25 min**
+  auto-stop (deep-work block).
+- **BREATH** — soft **7.83 Hz** under a strong **0.1 Hz** swell; **12 min**
+  auto-stop (urge-wave / paced-breath cue).
+- **WINDDOWN** — soft 7.83 + slower swell at lower power; **20 min**
+  auto-stop.
+- **WAVE** (default) — **136.1 Hz Ohm** + multi-mode Schumann cascade
+  (7.83 / 14.3 / 20.8) + 0.1 Hz envelope. Ohm is haptic tone only.
+- **SQUARE** — hard 7.83 Hz on/off feel-check.
+
+Modes use √n(n+1) cavity rates, not fake “15.66 Hz” integer harmonics.
+Hold on the WAVE face cycles protocols. Serial: `PROTOCOL FOCUS` etc.
 
 It streams JSON telemetry over USB serial once a second (when a PC is
 attached) and shows a **live analytics dashboard** on the CoreS3 screen
@@ -62,7 +69,8 @@ motor buzzing in a specific pattern, nothing more.
 |---|---|
 | Dual-core FreeRTOS | Wave synthesis pinned to **Core 1** with `vTaskDelayUntil` (1 ms); UI/serial on Core 0 |
 | Hardware LEDC PWM | 20 kHz silent carrier on the ESP32-S3 LEDC peripheral (10-bit duty) |
-| Tri-resonance WAVE | 136.1 Hz Ohm + 7.83 Hz ripple + 0.1 Hz envelope |
+| Protocol presets | FOCUS / BREATH / WINDDOWN with timed sessions + √n(n+1) modes |
+| Tri-resonance WAVE | 136.1 Hz Ohm + multi-mode cascade + 0.1 Hz envelope |
 | Optional ENV III ambient | Port A pressure/temp can detune Ohm in 134–138 Hz; works without the sensor |
 | Live dashboard | Status pill, frequency matrix, live meters, ENV III readouts when present |
 | Uptime | Boot uptime + run time (counts only while motor is running) |
